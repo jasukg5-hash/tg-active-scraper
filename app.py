@@ -1,10 +1,10 @@
 import asyncio
 import os
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
-from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 from telethon import TelegramClient
 from telethon.sessions import StringSession
@@ -17,8 +17,10 @@ API_HASH = os.environ.get("API_HASH", "")
 TG_SESSION = os.environ.get("TG_SESSION", "")
 APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
 
+BASE_DIR = Path(__file__).resolve().parent
+INDEX_FILE = BASE_DIR / "templates" / "index.html"
+
 app = FastAPI(title="Telegram Active Talkers Scraper")
-templates = Jinja2Templates(directory="templates")
 
 
 def require_auth(x_app_password: str = Header(default="")):
@@ -80,8 +82,10 @@ class ScrapeRequest(BaseModel):
 
 
 @app.get("/", response_class=HTMLResponse)
-async def home(request: Request):
-    return templates.TemplateResponse("index.html", {"request": request})
+async def home():
+    if not INDEX_FILE.is_file():
+        raise HTTPException(status_code=404, detail="templates/index.html not found")
+    return FileResponse(INDEX_FILE)
 
 
 @app.get("/api/groups", dependencies=[Depends(require_auth)])
