@@ -107,7 +107,7 @@
 <script>
     let messages = JSON.parse(localStorage.getItem('my_messages')) || ["heyy dear", "hello buddy", "hii brother", "Hey! Saw you in the group, how are you?"];
     let shortlist = JSON.parse(localStorage.getItem('my_shortlist')) || [];
-    let lastData = { all: [], premium: [], usernames: [], ids_only: [] };
+    let lastData = { all: [], premium: [], usernames: [], ids_only: [], errors: [] };
 
     function headers() {
         return {
@@ -125,7 +125,7 @@
             const data = await res.json();
             if (!res.ok) throw new Error(data.detail || "Failed to load groups");
             box.innerHTML = data.groups.map(g =>
-                `<label class="group-item"><input type="checkbox" class="grp-chk" value="${g.id}"><span>${escapeHtml(g.title)}</span></label>`
+                `<label class="group-item"><input type="checkbox" class="grp-chk" value="${g.id}" data-hash="${g.access_hash ?? ""}"><span>${escapeHtml(g.title)}</span></label>`
             ).join("") || "No megagroups found.";
             box.classList.remove("hidden");
             status.innerText = `Loaded ${data.groups.length} groups.`;
@@ -139,25 +139,30 @@
     }
 
     async function runScrape() {
-        const ids = Array.from(document.querySelectorAll(".grp-chk:checked")).map(c => Number(c.value));
+        const checked = Array.from(document.querySelectorAll(".grp-chk:checked"));
+        const groups = checked.map(c => ({
+            id: Number(c.value),
+            access_hash: c.dataset.hash ? Number(c.dataset.hash) : null
+        }));
         const days = Math.max(1, Number(document.getElementById("days_input").value) || 2);
         const status = document.getElementById("status");
-        if (!ids.length) {
+        if (!groups.length) {
             status.innerText = "Select at least one group first.";
             return;
         }
-        status.innerText = `Scraping ${ids.length} group(s) for past ${days} day(s)... this can take a moment.`;
+        status.innerText = `Scraping ${groups.length} group(s) for past ${days} day(s)... this can take a moment.`;
         try {
             const res = await fetch("/api/scrape", {
                 method: "POST",
                 headers: headers(),
-                body: JSON.stringify({ group_ids: ids, days })
+                body: JSON.stringify({ groups, group_ids: groups.map(g => g.id), days })
             });
             const data = await res.json();
             if (!res.ok) throw new Error(data.detail || "Scrape failed");
             lastData = data;
             renderAllSections();
-            status.innerText = `Done! Total=${data.all.length} | Premium=${data.premium.length} | Usernames=${data.usernames.length} | IDs Only=${data.ids_only.length}`;
+            const errNote = data.errors && data.errors.length ? ` | Errors: ${data.errors.join("; ")}` : "";
+            status.innerText = `Done! Total=${data.all.length} | Premium=${data.premium.length} | Usernames=${data.usernames.length} | IDs Only=${data.ids_only.length}${errNote}`;
         } catch (err) {
             status.innerText = "Error: " + err.message;
         }
