@@ -10,7 +10,13 @@ from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import GetParticipantsRequest
 from telethon.tl.functions.messages import GetDialogsRequest
-from telethon.tl.types import ChannelParticipantsAdmins, InputPeerEmpty, User
+from telethon.tl.types import (
+    ChannelParticipantsAdmins,
+    InputPeerChannel,
+    InputPeerEmpty,
+    PeerChannel,
+    User,
+)
 
 API_ID = int(os.environ.get("API_ID", "0"))
 API_HASH = os.environ.get("API_HASH", "")
@@ -49,7 +55,7 @@ def format_time_ago(dt: datetime) -> str:
     return f"{total_seconds // 86400}d ago"
 
 
-async def get_admin_ids(client: TelegramClient, target_group) -> set[int]:
+async def get_admin_ids(client: TelegramClient, entity) -> set[int]:
     admin_ids: set[int] = set()
     try:
         offset = 0
@@ -57,7 +63,7 @@ async def get_admin_ids(client: TelegramClient, target_group) -> set[int]:
         while True:
             participants = await client(
                 GetParticipantsRequest(
-                    channel=target_group,
+                    channel=entity,
                     filter=ChannelParticipantsAdmins(),
                     offset=offset,
                     limit=limit,
@@ -76,8 +82,14 @@ async def get_admin_ids(client: TelegramClient, target_group) -> set[int]:
     return admin_ids
 
 
+class GroupRef(BaseModel):
+    id: int
+    access_hash: int | None = None
+
+
 class ScrapeRequest(BaseModel):
-    group_ids: list[int] = Field(..., min_length=1)
+    group_ids: list[int] = Field(default_factory=list)
+    groups: list[GroupRef] = Field(default_factory=list)
     days: int = Field(default=2, ge=1, le=30)
 
 
@@ -101,7 +113,11 @@ async def list_groups():
             )
         )
         groups = [
-            {"id": c.id, "title": c.title}
+            {
+                "id": c.id,
+                "access_hash": getattr(c, "access_hash", None),
+                "title": c.title,
+            }
             for c in result.chats
             if getattr(c, "megagroup", False)
         ]
@@ -112,21 +128,46 @@ async def list_groups():
 async def scrape_groups(payload: ScrapeRequest):
     cutoff_date = datetime.now(timezone.utc) - timedelta(days=payload.days)
     all_members: dict[int, dict] = {}
+    errors: list[str] = []
+
+    targets: list[GroupRef] = list(payload.groups)
+    if not targets and payload.group_ids:
+        targets = [GroupRef(id=gid) for gid in payload.group_ids]
 
     async with get_client() as client:
         me = await client.get_me()
-        for gid in payload.group_ids:
+        # Populate Telethon's entity cache from dialogs first
+        dialogs = await client(
+            GetDialogsRequest(
+                offset_date=None,
+                offset_id=0,
+                offset_peer=InputPeerEmpty(),
+                limit=200,
+                hash=0,
+            )
+        )
+        chat_map = {c.id: c for c in dialogs.chats if getattr(c, "megagroup", False)}
+
+        for g in targets:
             try:
-                entity = await client.get_entity(gid)
+                chat = chat_map.get(g.id)
+                if chat is not None:
+                    entity = chat
+                elif g.access_hash is not None:
+                    entity = InputPeerChannel(g.id, g.access_hash)
+                else:
+                    entity = await client.get_entity(PeerChannel(g.id))
+
                 admin_ids = await get_admin_ids(client, entity)
                 msg_count = 0
+                max_messages = 25000  # safety guard per group to avoid Render HTTP timeout
 
-                async for message in client.iter_messages(entity, limit=None):
+                async for message in client.iter_messages(entity, limit=max_messages):
                     if not message.date or message.date < cutoff_date:
                         break
                     msg_count += 1
                     if msg_count % 2000 == 0:
-                        await asyncio.sleep(0.5)
+                        await asyncio.sleep(0.3)
 
                     sender = message.sender
                     if not isinstance(sender, User):
@@ -148,9 +189,9 @@ async def scrape_groups(payload: ScrapeRequest):
                             "raw_date": message.date,
                             "time_ago": format_time_ago(message.date),
                         }
-                await asyncio.sleep(1)
+                await asyncio.sleep(0.5)
             except Exception as e:
-                print(f"Error scraping {gid}: {e}")
+                errors.append(f"{g.id}: {e}")
 
     sorted_users = sorted(all_members.values(), key=lambda x: x["raw_date"], reverse=True)
     for u in sorted_users:
@@ -158,6 +199,7 @@ async def scrape_groups(payload: ScrapeRequest):
 
     return {
         "days": payload.days,
+        "errors": errors,
         "all": sorted_users,
         "premium": [u for u in sorted_users if u["is_premium"]],
         "usernames": [u for u in sorted_users if u["username"]],
